@@ -25,6 +25,13 @@ CREATE TABLE IF NOT EXISTS episodes (
  id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL REFERENCES profiles(chat_id) ON DELETE CASCADE,
  start_id INTEGER NOT NULL, end_id INTEGER NOT NULL, text TEXT NOT NULL, ts REAL NOT NULL, embedding TEXT, embedding_model TEXT,
  UNIQUE(chat_id,end_id));
+CREATE TABLE IF NOT EXISTS learned_media (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL REFERENCES profiles(chat_id) ON DELETE CASCADE,
+ kind TEXT NOT NULL CHECK(kind IN ('sticker','gif')), unique_id TEXT NOT NULL, file_id TEXT NOT NULL,
+ description TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', created REAL NOT NULL, updated REAL NOT NULL,
+ last_used REAL NOT NULL DEFAULT 0, use_count INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(chat_id,kind,unique_id));
+CREATE INDEX IF NOT EXISTS learned_media_chat ON learned_media(chat_id,kind,updated);
 CREATE TABLE IF NOT EXISTS usage (day TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(day,kind));
 CREATE TABLE IF NOT EXISTS initiative_counts (chat_id INTEGER NOT NULL REFERENCES profiles(chat_id) ON DELETE CASCADE,
  day TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(chat_id,day));
@@ -175,6 +182,42 @@ class Store:
         scored.sort(key=lambda x:x[0],reverse=True)
         return [{'id':r['id'],'key':r['key'],'value':r['value']} for _,r in scored[:limit]]
 
+    def learn_media(self,chat_id,kind,unique_id,file_id,description,tags,ts,limit=500):
+        if kind not in ('sticker','gif') or not unique_id or not file_id: return None
+        with self.conn:
+            self.conn.execute("""INSERT INTO learned_media(chat_id,kind,unique_id,file_id,description,tags,created,updated) VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(chat_id,kind,unique_id) DO UPDATE SET file_id=excluded.file_id,updated=excluded.updated,
+                description=CASE WHEN length(excluded.description)>length(learned_media.description) THEN excluded.description ELSE learned_media.description END,
+                tags=CASE WHEN length(excluded.tags)>length(learned_media.tags) THEN excluded.tags ELSE learned_media.tags END""",
+                (chat_id,kind,unique_id,file_id,description[:1000],tags[:500],ts,ts))
+            self.conn.execute('DELETE FROM learned_media WHERE chat_id=? AND id NOT IN (SELECT id FROM learned_media WHERE chat_id=? ORDER BY updated DESC,id DESC LIMIT ?)',(chat_id,chat_id,limit))
+            row=self.conn.execute('SELECT id FROM learned_media WHERE chat_id=? AND kind=? AND unique_id=?',(chat_id,kind,unique_id)).fetchone()
+            return row[0] if row else None
+
+    def media_list(self,chat_id,limit=100,kind=None):
+        sql='SELECT * FROM learned_media WHERE chat_id=?'; params=[chat_id]
+        if kind: sql+=' AND kind=?'; params.append(kind)
+        return [dict(r) for r in self.conn.execute(sql+' ORDER BY updated DESC,id DESC LIMIT ?',(*params,limit))]
+
+    def media_count(self,chat_id):
+        return {r['kind']:r['n'] for r in self.conn.execute('SELECT kind,count(*) n FROM learned_media WHERE chat_id=? GROUP BY kind',(chat_id,))}
+
+    def media_candidates(self,chat_id,query,ts,cooldown=0,kind=None,limit=12):
+        words=terms(query); scored=[]
+        for r in self.media_list(chat_id,5000,kind):
+            if r['last_used'] and ts-r['last_used']<cooldown: continue
+            overlap=len(words & terms(r['description']+' '+r['tags']))
+            # Prefer semantic labels/word overlap, then least recently sent. The director judges relevance.
+            scored.append((overlap,-r['last_used'],r['updated'],r))
+        scored.sort(key=lambda x:x[:3],reverse=True)
+        return [r for *_,r in scored[:limit]]
+
+    def media_used(self,chat_id,mid,ts):
+        with self.conn: self.conn.execute('UPDATE learned_media SET last_used=?,use_count=use_count+1 WHERE chat_id=? AND id=?',(ts,chat_id,mid))
+
+    def forget_media(self,chat_id,mid):
+        with self.conn: return bool(self.conn.execute('DELETE FROM learned_media WHERE chat_id=? AND id=?',(chat_id,mid)).rowcount)
+
     def forget(self,chat_id,mid):
         with self.conn: return bool(self.conn.execute('DELETE FROM memories WHERE chat_id=? AND id=?',(chat_id,mid)).rowcount)
 
@@ -184,7 +227,7 @@ class Store:
     def export(self,chat_id):
         p=self.profile(chat_id)
         rows=[dict(r) for r in self.conn.execute('SELECT role,content,ts FROM messages WHERE chat_id=? ORDER BY id',(chat_id,))]
-        return {'profile':p,'memories':self.facts(chat_id,100000,public=True),'episodes':[dict(r) for r in self.conn.execute('SELECT start_id,end_id,text,ts FROM episodes WHERE chat_id=? ORDER BY end_id',(chat_id,))],'messages':rows}
+        return {'profile':p,'memories':self.facts(chat_id,100000,public=True),'episodes':[dict(r) for r in self.conn.execute('SELECT start_id,end_id,text,ts FROM episodes WHERE chat_id=? ORDER BY end_id',(chat_id,))],'messages':rows,'learned_media':self.media_list(chat_id,5000)}
 
     def claim(self,day,kind,cap):
         """Reserve a provider call before sending it; failed calls also count."""

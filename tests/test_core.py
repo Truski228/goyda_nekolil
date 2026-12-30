@@ -31,6 +31,18 @@ class Core(unittest.TestCase):
         self.assertTrue(in_quiet(23,22,8)); self.assertTrue(in_quiet(3,22,8)); self.assertFalse(in_quiet(10,22,8)); self.assertFalse(in_quiet(0,0,0))
         self.assertEqual(requested_media('скинь селфи!'),'photo'); self.assertEqual(requested_media('/gif silly'),'gif')
         self.assertEqual(requested_media('привет как дела'),''); self.assertTrue(wants_pause('не пиши мне первым!'))
+    def test_learned_media_isolation_dedup_cooldown(self):
+        db=Store(':memory:'); ts=now_ts()
+        for cid in (42,43): db.ensure(cid,'tester','Asia/Bangkok',True,ts)
+        a=db.learn_media(42,'gif','uniq','old','кот смеётся','смех',ts)
+        self.assertEqual(a,db.learn_media(42,'gif','uniq','new','кот смеётся','смех',ts+1))
+        db.learn_media(43,'gif','uniq','other','кот','',ts)
+        self.assertEqual(db.media_candidates(42,'смех',ts+2)[0]['file_id'],'new')
+        db.media_used(42,a,ts+2)
+        self.assertEqual(db.media_candidates(42,'смех',ts+3,180),[])
+        self.assertEqual(db.media_count(42),{'gif':1}); self.assertEqual(db.media_count(43),{'gif':1})
+        self.assertFalse(db.forget_media(43,a)); db.reset(42); self.assertEqual(db.media_count(42),{})
+        db.close()
     def test_catalog(self):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/'media.json'; path.write_text(json.dumps([{'type':'sticker','file_id':'id1','tags':['cute']},{'type':'sticker','file_id':'id2','tags':['funny']}]))
@@ -60,6 +72,7 @@ class FakeAPI:
             return json.dumps({'mood':'warm','direction':'пошути','facts':[{'key':'food','value':'cake','confirmed':True}],'initiative':True})
         return json.dumps({'messages':['м?','ну привет'], 'caption':''})
     async def embed(self,text): return [1,0]
+    def reserve(self,*args): pass
 
 
 class FakeTransport:
@@ -84,6 +97,21 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.pending(42,self.db.profile(42)['processed_id']),[])
         self.assertEqual(self.db.facts(42)[0]['value'],'cake')
         ctx=json.loads(self.api.calls[-1][1]); self.assertIn('user_time',ctx); self.assertEqual(len(ctx['new_messages']),2)
+    async def test_contextual_media_reuse_no_generator(self):
+        ts=now_ts(); mid=self.db.learn_media(42,'sticker','u','telegram-file','laughing cat','смех',ts)
+        old_chat=self.api.chat
+        async def chat(kind,system,user,max_tokens):
+            if kind=='cheap':
+                self.api.calls.append((kind,user))
+                self.assertEqual(json.loads(user)['saved_media'][0]['id'],mid)
+                return json.dumps({'media':'sticker','media_id':mid,'direction':'funny'})
+            return await old_chat(kind,system,user,max_tokens)
+        self.api.chat=chat
+        self.db.add_user(42,'смешно!',ts,10)
+        self.assertTrue(await self.e.turn(42,self.db.pending(42,0)))
+        media=[v for v in self.t.sent if v[0]=='media']
+        self.assertEqual(media[0][2].content,'telegram-file')
+        self.assertEqual(self.db.media_list(42)[0]['use_count'],1)
     async def test_cheap_failure_does_not_break_dialogue(self):
         self.api.fail_cheap=True; self.db.add_user(42,'привет',now_ts(),10)
         self.assertTrue(await self.e.turn(42,self.db.pending(42,0))); self.assertEqual([k for k,_ in self.api.calls],['cheap','main'])
@@ -106,6 +134,16 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
 
 
 class HTTPContracts(unittest.IsolatedAsyncioTestCase):
+    async def test_reasoning_per_model(self):
+        cfg=config(main_reasoning='high',cheap_reasoning='none',vision_reasoning='low',main_max_tokens=4096)
+        db=Store(':memory:'); seen=[]
+        def handler(req):
+            seen.append(json.loads(req.content)); return httpx.Response(200,json={'choices':[{'message':{'content':'ok'}}]})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            api=Providers(cfg,db,client); await api.chat('main','s','u',1000); await api.chat('cheap','s','u',900)
+        self.assertEqual(seen[0]['reasoning_effort'],'high'); self.assertEqual(seen[0]['max_tokens'],4096)
+        self.assertEqual(seen[1]['reasoning_effort'],'none'); self.assertEqual(seen[1]['max_tokens'],900)
+        db.close()
     async def test_default_client_construction(self):
         db=Store(':memory:')
         with patch.dict(os.environ,{'AI_TRUST_ENV_PROXY':'false'}):

@@ -106,6 +106,7 @@ class Plan:
     event: str = ''
     media: str = 'none'
     media_query: str = ''
+    media_id: int | None = None
     explicit_media: bool = False
     reaction: str = ''
     facts: list = None
@@ -119,6 +120,7 @@ class Plan:
         p.event=clipped(d.get('event'),220)
         p.media=d.get('media') if isinstance(d.get('media'),str) and d.get('media') in MEDIA else 'none'
         p.media_query=clipped(d.get('media_query'),800)
+        if type(d.get('media_id')) is int and d['media_id']>0: p.media_id=d['media_id']
         p.explicit_media=d.get('explicit_media') is True
         p.reaction=d.get('reaction') if isinstance(d.get('reaction'),str) and d.get('reaction') in REACTIONS else ''
         p.initiative=d.get('initiative') is not False

@@ -20,6 +20,16 @@ def flag(name: str, default: bool = False) -> bool:
     return env(name, 'true' if default else 'false').lower() in {'1','yes','true','on'}
 
 
+REASONING_LEVELS = {'','none','minimal','low','medium','high','xhigh','max'}
+
+
+def reasoning_level(name: str) -> str:
+    value=env(name).lower()
+    if value not in REASONING_LEVELS:
+        raise ValueError(f'{name}: use none, minimal, low, medium, high, xhigh, max or blank')
+    return value
+
+
 def base_url(value: str) -> str:
     value = value.rstrip('/')
     if value:
@@ -89,6 +99,19 @@ class Settings:
     typing_delay: bool
     max_input_chars: int
     media_catalog: Path
+    main_reasoning: str = ''
+    cheap_reasoning: str = ''
+    vision_reasoning: str = ''
+    main_max_tokens: int = 0
+    cheap_max_tokens: int = 0
+    vision_max_tokens: int = 0
+    learn_media: bool = True
+    reuse_media: bool = True
+    media_reuse_cooldown: int = 180
+    learned_media_limit: int = 500
+    media_reuse_daily: int = 25
+    gif_search_daily: int = 12
+    auto_discover_gifs: bool = True
 
     @classmethod
     def from_env(cls) -> 'Settings':
@@ -119,4 +142,7 @@ class Settings:
                    integer('CHEAP_MAX_CALLS_PER_DAY',240,1,5000),integer('MEDIA_MAX_PER_DAY',5,0,100),integer('VOICE_MAX_PER_DAY',20,0,300),
                    integer('EMBEDDING_MAX_CALLS_PER_DAY',120,0,2000),integer('RECENT_MESSAGES',24,6,80),integer('SUMMARY_EVERY',18,6,100),
                    integer('MODEL_TIMEOUT_SECONDS',75,15,240),integer('DEBOUNCE_SECONDS',3,0,12),flag('NATURAL_TYPING',True),
-                   integer('MAX_INPUT_CHARS',12000,1000,30000),Path(env('MEDIA_CATALOG_PATH',str(data/'media.json'))))
+                   integer('MAX_INPUT_CHARS',12000,1000,30000),Path(env('MEDIA_CATALOG_PATH',str(data/'media.json'))),
+                   reasoning_level('MAIN_REASONING_EFFORT'),reasoning_level('CHEAP_REASONING_EFFORT'),reasoning_level('VISION_REASONING_EFFORT'),
+                   integer('MAIN_MAX_OUTPUT_TOKENS',0,0,64000),integer('CHEAP_MAX_OUTPUT_TOKENS',0,0,64000),integer('VISION_MAX_OUTPUT_TOKENS',0,0,64000),
+                   flag('AUTO_LEARN_MEDIA',True),flag('AUTO_REUSE_MEDIA',True),integer('MEDIA_REUSE_COOLDOWN_MINUTES',180,0,10080),integer('LEARNED_MEDIA_LIMIT',500,10,5000),integer('MEDIA_REUSE_MAX_PER_DAY',25,0,300),integer('GIF_SEARCH_MAX_PER_DAY',12,0,100),flag('AUTO_DISCOVER_GIFS',True))

@@ -98,8 +98,9 @@ class Engine:
         if not p['media']: return []
         c=self.cfg; available=[]
         if c.image.enabled or get_catalog(c.media_catalog,'photo',''): available.append('photo')
-        if c.giphy_key or get_catalog(c.media_catalog,'gif',''): available.append('gif')
-        if get_catalog(c.media_catalog,'sticker',''): available.append('sticker')
+        learned=self.db.media_count(p['chat_id'])
+        if c.giphy_key or learned.get('gif') or get_catalog(c.media_catalog,'gif',''): available.append('gif')
+        if learned.get('sticker') or get_catalog(c.media_catalog,'sticker',''): available.append('sticker')
         if c.speech.enabled: available.append('voice')
         if c.video_url or get_catalog(c.media_catalog,'video',''): available.append('video')
         return available
@@ -128,6 +129,9 @@ class Engine:
         facts,episodes=await self.find_memories(chat_id,query)
         ctx=self.context(p,state,old,rows,facts,proactive)
         ctx['archived_episodes']=episodes
+        candidates=self.db.media_candidates(chat_id,query,ts,self.cfg.media_reuse_cooldown*60) if p['media'] else []
+        ctx['saved_media']=[{'id':m['id'],'type':m['kind'],'description':m['description'],'tags':m['tags']} for m in candidates]
+        ctx['auto_reuse_media']=self.cfg.reuse_media
         before=old[0]['id'] if old else (rows[0]['id'] if rows else 0)
         ctx['archived_chat_hits']=format_rows(self.db.archive_search(chat_id,query,before),p['timezone'],800)
         plan=Plan(mood=state.mood,facts=[])
@@ -143,14 +147,22 @@ class Engine:
         available=ctx['media_available']; requested=requested_media(query) if rows else ''
         action=requested or (plan.media if plan.explicit_media and not proactive else 'none')
         if action=='none' and p['voice'] and 'voice' in available and not proactive: action='voice'
+        saved=next((m for m in candidates if m['id']==plan.media_id and m['kind']==plan.media),None)
+        if action=='none' and self.cfg.reuse_media and saved: action=plan.media
+        if action=='none' and self.cfg.auto_discover_gifs and self.cfg.giphy_key and plan.media=='gif' and 'gif' in available and not saved and random.random()<0.30: action='gif'
         if action=='none' and self.cfg.auto_media and plan.media in available and random.random()<0.35: action=plan.media
+        # A chosen saved item must match the actual requested kind. Explicit requests may bypass cooldown.
+        if saved and (saved['kind']!=action or (not self.cfg.reuse_media and not requested and not plan.explicit_media)): saved=None
+        if action in ('gif','sticker') and not saved and (requested or plan.explicit_media):
+            matches=self.db.media_candidates(chat_id,plan.media_query or query,ts,0,action,1)
+            saved=matches[0] if matches else None
         unavailable=action!='none' and action not in available
         if unavailable: action='none'
         if proactive:
             # Check again after cheap model: a new real message wins over an unsolicited one.
             fresh=self.db.profile(chat_id)
             if fresh['paused'] or not fresh['proactive'] or fresh['last_user']!=p['last_user'] or self.db.pending(chat_id,fresh['processed_id']): return False
-        ctx['plan']={'mood':plan.mood,'direction':plan.direction,'event':state.event,'media_to_attempt':action,'requested_media_unavailable':unavailable}
+        ctx['plan']={'saved_media_selected':{'type':saved['kind'],'description':saved['description']} if saved else None,'mood':plan.mood,'direction':plan.direction,'event':state.event,'media_to_attempt':action,'requested_media_unavailable':unavailable}
         try:
             async with self.transport.typing(chat_id):
                 answer=Reply.parse(await self.api.chat('main',PERSONA+'\n\n'+WRITER_RULES,pack(ctx),1300))
@@ -191,11 +203,20 @@ class Engine:
         if action!='none' and sent:
             try:
                 async with self.transport.typing(chat_id):
-                    media=await self.make_media(action,plan.media_query or query,' '.join(answer.messages))
+                    if saved:
+                        self.api.reserve('media_reuse',self.cfg.media_reuse_daily)
+                        media=Media(action,saved['file_id'],saved_id=saved['id'])
+                    else: media=await self.make_media(action,plan.media_query or query,' '.join(answer.messages))
                 caption=answer.caption
                 if action in {'photo','video'} and isinstance(media.content,bytes) and caption:
                     caption=caption[:600]
-                await self.transport.media(chat_id,media,caption)
+                sent_media=await self.transport.media(chat_id,media,caption)
+                if media.saved_id: self.db.media_used(chat_id,media.saved_id,now_ts())
+                elif self.cfg.learn_media and action in ('gif','sticker') and sent_media:
+                    obj=getattr(sent_media,'animation' if action=='gif' else 'sticker',None)
+                    if obj:
+                        mid=self.db.learn_media(chat_id,action,obj.file_unique_id,obj.file_id,caption,plan.media_query or query[:500],now_ts(),self.cfg.learned_media_limit)
+                        if mid: self.db.media_used(chat_id,mid,now_ts())
                 self.db.add_message(chat_id,'assistant',f'[Отправлен {action}. {caption}]',now_ts())
             except Exception as exc:
                 log.warning('media failed: %s',type(exc).__name__)

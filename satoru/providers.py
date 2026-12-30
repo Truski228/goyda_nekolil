@@ -20,6 +20,7 @@ class Media:
     kind: str
     content: bytes | str
     filename: str = ''
+    saved_id: int | None = None
 
 
 class Providers:
@@ -52,13 +53,17 @@ class Providers:
         ep={'main':self.cfg.main,'cheap':self.cfg.cheap,'vision':self.cfg.vision}[kind]
         if not ep.enabled: raise ProviderError(f'{kind} disabled')
         self.reserve('main' if kind=='main' else 'cheap',self.cfg.main_daily if kind=='main' else self.cfg.cheap_daily)
-        payload={'model':ep.model,'messages':[{'role':'system','content':system},{'role':'user','content':user}], 'max_tokens':max_tokens}
+        effort=getattr(self.cfg,kind+'_reasoning')
+        token_cap=getattr(self.cfg,kind+'_max_tokens') or max_tokens
+        payload={'model':ep.model,'messages':[{'role':'system','content':system},{'role':'user','content':user}], 'max_tokens':token_cap}
+        if effort: payload['reasoning_effort']=effort
         # Optional gateway-specific settings (temperature, reasoning effort, token field, etc.).
         raw_opts=os.getenv(kind.upper()+'_CHAT_OPTIONS_JSON','').strip()
         if raw_opts:
             try:
                 opts=json.loads(raw_opts)
                 if not isinstance(opts,dict) or any(k in opts for k in ('model','messages','stream')): raise ValueError()
+                if 'reasoning' in opts: payload.pop('reasoning_effort',None)
                 payload.update(opts); payload={k:v for k,v in payload.items() if v is not None}
             except ValueError: raise ProviderError('invalid chat options JSON') from None
         r=await self.request(ep,'/chat/completions',payload)
@@ -99,7 +104,10 @@ class Providers:
         ep=self.cfg.speech
         if not ep.enabled: raise ProviderError('TTS disabled')
         self.reserve('voice',self.cfg.speech_daily)
-        r=await self.request(ep,'/audio/speech',{'model':ep.model,'input':text[:2500],'voice':self.cfg.speech_voice,'response_format':'opus'})
+        payload={'model':ep.model,'input':text[:2500],'voice':self.cfg.speech_voice,'response_format':'opus'}
+        instructions=os.getenv('TTS_INSTRUCTIONS','').strip()
+        if instructions: payload['instructions']=instructions[:1000]
+        r=await self.request(ep,'/audio/speech',payload)
         if not r.content or len(r.content)>15_000_000: raise ProviderError('invalid audio data')
         # Telegram voice expects Ogg Opus; fall back to an audio document for other formats.
         return Media('voice' if r.content.startswith(b'OggS') else 'audio',r.content,'voice.ogg' if r.content.startswith(b'OggS') else 'voice.mp3')
@@ -108,7 +116,7 @@ class Providers:
         ep=self.cfg.image
         if not ep.enabled: raise ProviderError('image generation disabled')
         self.reserve('media',self.cfg.media_daily)
-        d=self.json_response(await self.request(ep,'/images/generations',{'model':ep.model,'prompt':prompt[:1500],'size':self.cfg.image_size,'n':1}))
+        d=self.json_response(await self.request(ep,'/images/generations',{'model':ep.model,'prompt':prompt[:1500],'size':self.cfg.image_size,'n':1,'response_format':'b64_json'}))
         try:
             item=d['data'][0]
             if item.get('b64_json'):
@@ -116,13 +124,16 @@ class Providers:
                 if not raw or len(raw)>10_000_000: raise ValueError()
                 return Media('photo',raw,'generated.png')
             url=item.get('url','')
+            if isinstance(url,str) and url.startswith('data:image/') and ';base64,' in url:
+                raw=base64.b64decode(url.split(';base64,',1)[1],validate=True)
+                if raw and len(raw)<=10_000_000: return Media('photo',raw,'generated.png')
             if safe_media_url(url): return Media('photo',url)
         except (ValueError,KeyError,IndexError,TypeError): pass
         raise ProviderError('invalid image result')
 
     async def gif(self,query):
         if not self.cfg.giphy_key: raise ProviderError('GIF search disabled')
-        self.reserve('media',self.cfg.media_daily)
+        self.reserve('gif_search',self.cfg.gif_search_daily)
         try:
             r=await self.client.get('https://api.giphy.com/v1/gifs/search',params={'api_key':self.cfg.giphy_key,'q':query[:100] or 'funny anime reaction','limit':8,'rating':'pg-13','lang':'en'})
             if r.status_code!=200: raise ProviderError(f'GIF HTTP {r.status_code}')
