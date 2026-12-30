@@ -1,4 +1,7 @@
-import asyncio, contextlib, json, os, tempfile, unittest
+import asyncio, contextlib, io, json, os, tempfile, unittest
+from types import SimpleNamespace
+from PIL import Image
+from satoru.app import observe
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -131,6 +134,33 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
     async def test_pause_message_updates_setting(self):
         self.db.add_user(42,'не пиши мне первым!',now_ts(),10)
         await self.e.turn(42,self.db.pending(42,0)); self.assertEqual(self.db.profile(42)['proactive'],0)
+
+
+class StickerVision(unittest.IsolatedAsyncioTestCase):
+    def message(self,sticker):
+        return SimpleNamespace(text=None,caption=None,photo=None,document=None,sticker=sticker,animation=None,video=None,video_note=None,voice=None,audio=None)
+    async def test_static_original_webp_without_thumbnail(self):
+        buf=io.BytesIO(); Image.new('RGBA',(32,32),(255,0,0,180)).save(buf,format='WEBP')
+        data=buf.getvalue(); calls=[]
+        class Tr:
+            async def download(self,file_id,size,max_bytes): calls.append(file_id); return data
+        class API:
+            async def describe(self,raw,mime,caption):
+                calls.append((mime,raw[:8])); return 'Красный квадрат'
+        cfg=config(vision=Endpoint('https://vision.test/v1','v','vision'))
+        st=SimpleNamespace(emoji='❤️',is_animated=False,is_video=False,thumbnail=None,file_id='original-webp',file_size=len(data))
+        answer=await observe(self.message(st),cfg,API(),Tr())
+        self.assertEqual(calls,['original-webp',('image/png',b'\x89PNG\r\n\x1a\n')]); self.assertIn('оригинал статического стикера',answer); self.assertIn('Красный квадрат',answer)
+    async def test_animated_with_thumbnail_and_without(self):
+        buf=io.BytesIO(); Image.new('RGB',(32,32),'red').save(buf,format='JPEG'); data=buf.getvalue(); calls=[]
+        class Tr:
+            async def download(self,file_id,size,max_bytes): calls.append(file_id); return data
+        class API:
+            async def describe(self,raw,mime,caption): return 'Эскиз'
+        cfg=config(vision=Endpoint('https://vision.test/v1','v','vision'))
+        st=SimpleNamespace(emoji='😄',is_animated=True,is_video=False,thumbnail=None,file_id='tgs',file_size=10)
+        answer=await observe(self.message(st),cfg,API(),Tr()); self.assertIn('отсутствует миниатюра',answer); self.assertEqual(calls,[])
+        st.thumbnail=SimpleNamespace(file_id='thumb',file_size=len(data)); answer=await observe(self.message(st),cfg,API(),Tr()); self.assertIn('миниатюра анимированного',answer); self.assertEqual(calls,['thumb'])
 
 
 class HTTPContracts(unittest.IsolatedAsyncioTestCase):

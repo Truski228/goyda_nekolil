@@ -187,7 +187,10 @@ class Store:
         with self.conn:
             self.conn.execute("""INSERT INTO learned_media(chat_id,kind,unique_id,file_id,description,tags,created,updated) VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(chat_id,kind,unique_id) DO UPDATE SET file_id=excluded.file_id,updated=excluded.updated,
-                description=CASE WHEN length(excluded.description)>length(learned_media.description) THEN excluded.description ELSE learned_media.description END,
+                description=CASE
+                WHEN instr(excluded.description,'[Наблюдение модели зрения')>0 AND (instr(learned_media.description,'[Наблюдение модели зрения')=0 OR instr(excluded.description,'[Источник зрения: оригинал статического стикера]')>0) THEN excluded.description
+                WHEN instr(learned_media.description,'[Наблюдение модели зрения')>0 THEN learned_media.description
+                WHEN length(excluded.description)>length(learned_media.description) THEN excluded.description ELSE learned_media.description END,
                 tags=CASE WHEN length(excluded.tags)>length(learned_media.tags) THEN excluded.tags ELSE learned_media.tags END""",
                 (chat_id,kind,unique_id,file_id,description[:1000],tags[:500],ts,ts))
             self.conn.execute('DELETE FROM learned_media WHERE chat_id=? AND id NOT IN (SELECT id FROM learned_media WHERE chat_id=? ORDER BY updated DESC,id DESC LIMIT ?)',(chat_id,chat_id,limit))

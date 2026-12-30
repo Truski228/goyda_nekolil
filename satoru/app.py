@@ -7,6 +7,7 @@ from aiogram import Bot, Dispatcher, Router
 from aiogram.enums import ChatAction, ChatType
 from aiogram.types import Message, BotCommand, BufferedInputFile, ReactionTypeEmoji, ErrorEvent
 from dotenv import load_dotenv
+from PIL import Image, UnidentifiedImageError
 from .config import Settings
 from .domain import State,now_ts,local_day,local_dt,clipped
 from .providers import Providers,ProviderError,Media
@@ -63,6 +64,7 @@ HELP='''Это личный фанатский AI-чат с вымышленны
 
 Управление:
 /status — время, настроение, доступные медиа
+/last_vision — последний результат анализа изображения
 /pause — остановить инициативные сообщения
 /resume — снова разрешить инициативу
 /proactive on|off — то же переключение
@@ -85,22 +87,45 @@ HELP='''Это личный фанатский AI-чат с вымышленны
 /stop — псевдоним /pause. Обычные ответы продолжают работать.''' 
 
 
+def normalize_vision_image(raw:bytes):
+    """Decode a real raster image, including WebP, and send lossless PNG for gateway compatibility."""
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            if im.width*im.height>25_000_000: raise ProviderError('изображение слишком большое')
+            im.seek(0); im.thumbnail((1536,1536))
+            # Composite transparency on neutral light background so sticker outlines remain legible.
+            if im.mode in ('RGBA','LA') or 'transparency' in im.info:
+                rgba=im.convert('RGBA'); background=Image.new('RGBA',rgba.size,(244,244,244,255)); background.alpha_composite(rgba); im=background.convert('RGB')
+            else: im=im.convert('RGB')
+            out=io.BytesIO(); im.save(out,format='PNG',optimize=False)
+            data=out.getvalue()
+            if len(data)>8_000_000: raise ProviderError('изображение слишком большое после преобразования')
+            return data,'image/png'
+    except (OSError,UnidentifiedImageError,ValueError) as exc:
+        raise ProviderError('не удалось декодировать изображение') from None
+
+
 async def observe(message:Message,cfg:Settings,api:Providers,transport:TelegramTransport):
     caption=message.caption or ''
     if message.text: return message.text[:cfg.max_input_chars]
-    label='[Вложение без текстового описания]'; attach=None; mime='image/jpeg'
+    label='[Вложение без текстового описания]'; attach=None; source='изображение'; fallback=None; is_visual=False
     if message.photo:
-        label='[Получена фотография]'; attach=message.photo[-1]
+        label='[Получена фотография]'; attach=message.photo[-1]; is_visual=True
     elif message.document and message.document.mime_type in {'image/jpeg','image/png','image/webp'}:
-        label='[Получен файл изображения]'; attach=message.document; mime=message.document.mime_type
+        label='[Получен файл изображения]'; attach=message.document; is_visual=True
     elif message.sticker:
-        label=f'[Получен стикер; эмодзи: {message.sticker.emoji or "не указан"}]'; attach=message.sticker.thumbnail
+        st=message.sticker; is_visual=True
+        label=f'[Получен стикер; эмодзи: {st.emoji or "не указан"}]'
+        if not st.is_animated and not st.is_video:
+            attach=st; fallback=st.thumbnail; source='оригинал статического стикера'
+        else:
+            attach=st.thumbnail; source='миниатюра анимированного/видео-стикера'
     elif message.animation:
-        label='[Получена GIF-анимация; доступна только миниатюра]'; attach=message.animation.thumbnail
+        label='[Получена GIF-анимация; доступна миниатюра]'; attach=message.animation.thumbnail; source='миниатюра GIF'; is_visual=True
     elif message.video:
-        label='[Получено видео; доступна только миниатюра, не полный ролик]'; attach=message.video.thumbnail
+        label='[Получено видео; доступна только миниатюра, не полный ролик]'; attach=message.video.thumbnail; source='миниатюра видео'; is_visual=True
     elif message.video_note:
-        label='[Получено видеосообщение; доступна только миниатюра]'; attach=message.video_note.thumbnail
+        label='[Получено видеосообщение; доступна только миниатюра]'; attach=message.video_note.thumbnail; source='миниатюра видеосообщения'; is_visual=True
     elif message.voice or message.audio:
         audio=message.voice or message.audio
         label='[Получено голосовое/аудио; расшифровка недоступна]'
@@ -112,13 +137,26 @@ async def observe(message:Message,cfg:Settings,api:Providers,transport:TelegramT
                 if transcription: label='[Расшифровка голосового пользователя] '+transcription
             except Exception as exc: log.info('transcription unavailable: %s',type(exc).__name__)
         return (label+'\n'+caption)[:cfg.max_input_chars]
-    if attach and cfg.vision.enabled:
-        try:
-            raw=await transport.download(attach.file_id,attach.file_size,8_000_000)
-            description=await api.describe(raw,mime,caption)
-            if description: label+='\n[Наблюдение модели зрения, может ошибаться] '+description
-        except Exception as exc: log.info('vision unavailable: %s',type(exc).__name__)
-    elif attach: label+=' [Режим зрения не подключён]'
+    if is_visual:
+        if not cfg.vision.enabled: label+=' [Зрение: VISION_MODEL не подключена]'
+        elif not attach: label+=' [Зрение: отсутствует миниатюра, полный анимированный файл не анализируется]'
+        else:
+            try:
+                try:
+                    raw=await transport.download(attach.file_id,attach.file_size,8_000_000)
+                    image_data,mime=normalize_vision_image(raw)
+                except Exception:
+                    if not fallback: raise
+                    raw=await transport.download(fallback.file_id,fallback.file_size,8_000_000)
+                    image_data,mime=normalize_vision_image(raw); source='миниатюра статического стикера'
+                description=await api.describe(image_data,mime,caption)
+                if description: label+='\n[Источник зрения: '+source+']\n[Наблюдение модели зрения, может ошибаться] '+description
+                else: label+=' [Зрение: модель вернула пустое описание]'
+            except ProviderError as exc:
+                log.info('vision unavailable: %s',type(exc).__name__); label+=' [Зрение: '+str(exc)[:150]+']'
+            except Exception as exc:
+                log.info('vision unavailable: %s',type(exc).__name__); label+=' [Зрение: не удалось получить изображение из Telegram]'
+
     return (label+'\n'+caption)[:cfg.max_input_chars]
 
 
@@ -183,6 +221,10 @@ def make_router(cfg,db,api,engine,transport):
             if cmd=='/status':
                 p=db.profile(cid); st=State.load(p['state']); options=engine.media_options(p)
                 await message.answer(f'Твоё время: {local_dt(now_ts(),p["timezone"]):%d.%m %H:%M} ({p["timezone"]})\nТокио: {local_dt(now_ts(),cfg.character_timezone):%d.%m %H:%M}\nНастроение (симуляция): {st.mood}\nЗанятие: {st.activity}\nИнициатива: {"вкл" if p["proactive"] and not p["paused"] else "выкл"}\nТихие часы: {cfg.quiet_start:02d}:00–{cfg.quiet_end:02d}:00\nМедиа: {", ".join(options) or "не подключены"}\nЗрение: {"вкл" if cfg.vision.enabled else "выкл"}\nРаспознавание голоса: {"вкл" if cfg.stt.enabled else "выкл"}\nВекторная память: {"вкл" if cfg.embedding.enabled else "выкл"}'); return
+            if cmd=='/last_vision':
+                rows=db.recent(cid,80)
+                item=next((r for r in reversed(rows) if r['role']=='user' and ('[Наблюдение модели зрения' in r['content'] or '[Зрение:' in r['content'])),None)
+                await message.answer('Модель зрения: '+(cfg.vision.model if cfg.vision.enabled else 'не подключена')+'\n'+(item['content'][:2500] if item else 'Пока нет результата. Пришли фото или стикер.')); return
             if cmd=='/budget':
                 d=local_day(now_ts(),cfg.timezone); counts=db.counts(d)
                 caps={'main':cfg.main_daily,'cheap':cfg.cheap_daily,'embedding':cfg.embedding_daily,'media':cfg.media_daily,'media_reuse':cfg.media_reuse_daily,'gif_search':cfg.gif_search_daily,'voice':cfg.speech_daily}
@@ -235,7 +277,8 @@ def make_router(cfg,db,api,engine,transport):
             cached=None
             if cfg.learn_media and asset:
                 cached=next((m for m in db.media_list(cid,cfg.learned_media_limit,kind) if m['unique_id']==asset.file_unique_id),None)
-            if cached and '[Наблюдение модели зрения' in cached['description']:
+            static_sticker=bool(message.sticker and not message.sticker.is_animated and not message.sticker.is_video)
+            if cached and '[Наблюдение модели зрения' in cached['description'] and (not static_sticker or '[Источник зрения: оригинал статического стикера]' in cached['description']):
                 text=cached['description']+'\n'+(message.caption or '')
             else: text=await observe(message,cfg,api,transport)
             if cfg.learn_media and asset:
